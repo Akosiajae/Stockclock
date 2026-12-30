@@ -1,0 +1,6 @@
+{
+  "name": "StockClock",
+  "description": "Beat the clock on every shelf. Retail and pharmacy inventory expiration, batch tracking, and pull-out schedule desktop application.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
