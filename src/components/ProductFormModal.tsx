@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock,
-  Camera,
   CheckCircle2,
   Loader2,
-  ScanBarcode,
   Upload,
   X,
 } from 'lucide-react';
@@ -25,7 +23,6 @@ import {
   isValidIsoDate,
 } from '../utils/dateAndStatus.ts';
 import { matchRgPolicyByBarcodeOrSku } from '../utils/rgPolicyParser.ts';
-import { WebcamBarcodeModal } from './WebcamBarcodeModal.tsx';
 
 export interface ProductFormPrefill {
   barcode?: string;
@@ -96,7 +93,6 @@ export function ProductFormModal({
   const [locationNote, setLocationNote] = useState('');
 
   const [matchedPolicy, setMatchedPolicy] = useState<RgPolicyEntry | null>(null);
-  const [webcamMode, setWebcamMode] = useState<'barcode' | 'photo' | null>(null);
   const [scanningPackaging, setScanningPackaging] = useState(false);
   const [packagingFeedback, setPackagingFeedback] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -104,6 +100,8 @@ export function ProductFormModal({
 
   const lastAppliedCodeRef = useRef<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const expiryInputRef = useRef<HTMLInputElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
 
   // Automatic RG Policy Lookup whenever barcode is entered or scanned
   useEffect(() => {
@@ -281,7 +279,7 @@ export function ProductFormModal({
               </div>
             )}
 
-            {/* Barcode + Webcam Scan + Automatic RG Policy Match Banner */}
+            {/* Barcode + Automatic RG Policy Match Banner */}
             <div className="space-y-2.5">
               <label
                 htmlFor="product-barcode-input"
@@ -289,30 +287,26 @@ export function ProductFormModal({
               >
                 Barcode (UPC / EAN / Code 128)
               </label>
-              <div className="flex items-center gap-2">
-                <input
-                  id="product-barcode-input"
-                  type="text"
-                  value={barcode}
-                  onChange={(e) => setBarcode(e.target.value)}
-                  onKeyDown={(e) => {
-                    // Prevent accidental form submit from USB handheld scanner trailing Enter
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
+              <input
+                id="product-barcode-input"
+                type="text"
+                autoFocus={mode === 'create' && !prefill?.barcode}
+                value={barcode}
+                onChange={(e) => setBarcode(e.target.value)}
+                onKeyDown={(e) => {
+                  // Auto-handle USB handheld scanner trailing Enter by moving to next field
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (matchedPolicy && mode === 'create') {
+                      expiryInputRef.current?.focus();
+                    } else {
+                      nameInputRef.current?.focus();
                     }
-                  }}
-                  placeholder="Scan with USB handheld or type barcode / SKU…"
-                  className="glass-input font-mono"
-                />
-                <button
-                  type="button"
-                  onClick={() => setWebcamMode('barcode')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white transition-colors whitespace-nowrap shrink-0"
-                >
-                  <ScanBarcode className="w-4 h-4" />
-                  Webcam Scan
-                </button>
-              </div>
+                  }
+                }}
+                placeholder="Scan with USB/Bluetooth handheld scanner or type barcode / SKU…"
+                className="glass-input font-mono"
+              />
 
               {matchedPolicy && (
                 <div
@@ -343,6 +337,7 @@ export function ProductFormModal({
                   Product Name <span className="text-red-500">*</span>
                 </label>
                 <input
+                  ref={nameInputRef}
                   id="product-name-input"
                   type="text"
                   required
@@ -468,15 +463,6 @@ export function ProductFormModal({
                     <button
                       type="button"
                       disabled={scanningPackaging}
-                      onClick={() => setWebcamMode('photo')}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-                    >
-                      <Camera className="w-3.5 h-3.5" />
-                      Camera Expiry Scan
-                    </button>
-                    <button
-                      type="button"
-                      disabled={scanningPackaging}
                       onClick={() => fileInputRef.current?.click()}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
                     >
@@ -540,6 +526,7 @@ export function ProductFormModal({
                       Expiration Date <span className="text-red-500">*</span>
                     </label>
                     <input
+                      ref={expiryInputRef}
                       id="init-batch-expiry"
                       type="date"
                       required
@@ -660,32 +647,6 @@ export function ProductFormModal({
           </form>
         </div>
       </div>
-
-      {webcamMode === 'barcode' && (
-        <WebcamBarcodeModal
-          mode="barcode"
-          title="Scan Product Barcode"
-          subtitle="Hold the barcode inside the frame or scan with your USB handheld scanner."
-          onClose={() => setWebcamMode(null)}
-          onBarcodeDetected={(code) => {
-            setBarcode(code);
-            setWebcamMode(null);
-          }}
-        />
-      )}
-
-      {webcamMode === 'photo' && (
-        <WebcamBarcodeModal
-          mode="photo"
-          title="Scan Packaging Expiry & Batch #"
-          subtitle="Capture a clear photo of the EXP date and optional Lot/Batch print on the box."
-          onClose={() => setWebcamMode(null)}
-          onPhotoCaptured={(b64, mime) => {
-            setWebcamMode(null);
-            processPackagingImage(b64, mime);
-          }}
-        />
-      )}
     </>
   );
 }

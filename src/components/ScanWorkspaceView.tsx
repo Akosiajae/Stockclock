@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AlertTriangle,
   Archive,
   CalendarClock,
-  Camera,
   CheckCircle2,
+  ChevronDown,
   FileSpreadsheet,
   Loader2,
   Plus,
@@ -35,13 +35,16 @@ import {
 } from '../utils/dateAndStatus.ts';
 import {
   isReceiptRowReadyForAutoAdd,
-  matchRgPolicyByBarcodeOrSku,
   matchRgPolicyForReceiptRow,
-  normalizeCode,
   stripLeadingZeros,
 } from '../utils/rgPolicyParser.ts';
+import {
+  lookupInventoryAndPolicy,
+  shouldAutoEnterBarcode,
+  type LookupFieldMode,
+  type LookupSuggestion,
+} from '../utils/scannerLookup.ts';
 import { StatusLabel } from './StatusText.tsx';
-import { WebcamBarcodeModal } from './WebcamBarcodeModal.tsx';
 import { ReceiptRowEditorModal } from './ReceiptRowEditorModal.tsx';
 
 export type ScanWorkspaceMode = 'barcode' | 'receipt-table';
@@ -75,11 +78,20 @@ export function ScanWorkspaceView({
   onResetRgPolicy,
   onAutoAddReceiptRow,
 }: ScanWorkspaceViewProps) {
-  // Barcode Mode state
+  // Barcode / Lookup Mode state
+  const [lookupField, setLookupField] = useState<LookupFieldMode>('barcode');
   const [scanInput, setScanInput] = useState('');
-  const [submittedCode, setSubmittedCode] = useState('');
-  const [webcamBarcodeOpen, setWebcamBarcodeOpen] = useState(false);
+  const [submittedQuery, setSubmittedQuery] = useState('');
+  const [submittedField, setSubmittedField] = useState<LookupFieldMode>('barcode');
+  const [selectedProductOverride, setSelectedProductOverride] = useState<Product | null>(null);
+  const [selectedPolicyOverride, setSelectedPolicyOverride] = useState<RgPolicyEntry | null>(null);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+
   const barcodeInputRef = useRef<HTMLInputElement | null>(null);
+  const keyTimestampsRef = useRef<number[]>([]);
+  const autoEnterTimerRef = useRef<number | null>(null);
+  const globalBufferRef = useRef<string>('');
+  const globalBufferTimerRef = useRef<number | null>(null);
 
   // Auto-add Receipt Table Mode state
   const [autoAddEnabled, setAutoAddEnabled] = useState(true);
@@ -87,7 +99,6 @@ export function ScanWorkspaceView({
   const [editingRowId, setEditingRowId] = useState<string | null>(null);
   const [uploadingPolicy, setUploadingPolicy] = useState(false);
   const [scanningReceipt, setScanningReceipt] = useState(false);
-  const [webcamReceiptOpen, setWebcamReceiptOpen] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [tableBanner, setTableBanner] = useState<{
     tone: 'success' | 'info' | 'error';
@@ -100,11 +111,97 @@ export function ScanWorkspaceView({
 
   const todayIso = getLocalTodayIso();
 
+  const triggerLookup = useCallback(
+    (raw: string, fieldOverride?: LookupFieldMode, selectAfter = false) => {
+      const cleaned = raw.trim();
+      if (!cleaned) return;
+      if (autoEnterTimerRef.current !== null) {
+        window.clearTimeout(autoEnterTimerRef.current);
+        autoEnterTimerRef.current = null;
+      }
+      keyTimestampsRef.current = [];
+      const activeField = fieldOverride ?? lookupField;
+      setScanInput(cleaned);
+      setSubmittedQuery(cleaned);
+      setSubmittedField(activeField);
+      setSelectedProductOverride(null);
+      setSelectedPolicyOverride(null);
+      setShowSuggestions(false);
+
+      if (selectAfter) {
+        window.setTimeout(() => {
+          barcodeInputRef.current?.focus();
+          barcodeInputRef.current?.select();
+        }, 0);
+      }
+    },
+    [lookupField]
+  );
+
   useEffect(() => {
     if (mode === 'barcode') {
       barcodeInputRef.current?.focus();
     }
-  }, [mode]);
+  }, [mode, lookupField]);
+
+  // Global USB/Bluetooth handheld scanner auto-capture & auto-enter when in Barcode/UPC mode
+  useEffect(() => {
+    if (mode !== 'barcode' || lookupField !== 'barcode') return;
+
+    function handleGlobalKeyDown(e: KeyboardEvent) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      // Let focused inputs handle their own scanner burst directly
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      // Do not intercept if a modal dialog is open
+      if (document.querySelector('[role="dialog"]')) return;
+
+      if (e.key === 'Enter' && globalBufferRef.current.trim().length >= 3) {
+        e.preventDefault();
+        const code = globalBufferRef.current.trim();
+        globalBufferRef.current = '';
+        if (globalBufferTimerRef.current !== null) {
+          window.clearTimeout(globalBufferTimerRef.current);
+          globalBufferTimerRef.current = null;
+        }
+        triggerLookup(code, 'barcode', true);
+        return;
+      }
+
+      if (e.key.length === 1) {
+        globalBufferRef.current += e.key;
+        if (globalBufferTimerRef.current !== null) {
+          window.clearTimeout(globalBufferTimerRef.current);
+        }
+        // Auto-enter once rapid handheld scanner burst stops (even without Enter suffix)
+        globalBufferTimerRef.current = window.setTimeout(() => {
+          const code = globalBufferRef.current.trim();
+          globalBufferRef.current = '';
+          globalBufferTimerRef.current = null;
+          if (code.length >= 5) {
+            triggerLookup(code, 'barcode', true);
+          }
+        }, 160);
+      }
+    }
+
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalKeyDown);
+      if (globalBufferTimerRef.current !== null) {
+        window.clearTimeout(globalBufferTimerRef.current);
+      }
+    };
+  }, [mode, lookupField, triggerLookup]);
+
+  useEffect(() => {
+    return () => {
+      if (autoEnterTimerRef.current !== null) {
+        window.clearTimeout(autoEnterTimerRef.current);
+      }
+    };
+  }, []);
 
   // Re-evaluate RG Policy matches when policy catalog changes
   useEffect(() => {
@@ -162,35 +259,76 @@ export function ScanWorkspaceView({
     });
   }, [receiptRows, autoAddEnabled, onAutoAddReceiptRow]);
 
-  // Barcode Lookup computation
-  const normalizedQuery = normalizeCode(submittedCode);
-  const trimmedQuery = stripLeadingZeros(submittedCode);
+  // Live suggestions while typing in SKU, Item Description, or Barcode mode
+  const liveLookup = useMemo(
+    () => lookupInventoryAndPolicy(scanInput, lookupField, products, rgPolicyEntries),
+    [scanInput, lookupField, products, rgPolicyEntries]
+  );
 
-  const matchedInventoryProduct = normalizedQuery
-    ? products.find((p) => {
-        const pBar = normalizeCode(p.barcode);
-        const pSku = normalizeCode(p.sku);
-        return (
-          (pBar && (pBar === normalizedQuery || stripLeadingZeros(pBar) === trimmedQuery)) ||
-          (pSku && pSku === normalizedQuery)
-        );
-      }) ?? null
-    : null;
+  // Submitted lookup result
+  const submittedLookup = useMemo(
+    () => lookupInventoryAndPolicy(submittedQuery, submittedField, products, rgPolicyEntries),
+    [submittedQuery, submittedField, products, rgPolicyEntries]
+  );
+
+  const matchedInventoryProduct = selectedProductOverride
+    ? products.find((p) => p.id === selectedProductOverride.id) ?? selectedProductOverride
+    : submittedLookup.product;
 
   const inventoryEvaluation = matchedInventoryProduct
     ? evaluateProduct(matchedInventoryProduct, settings, todayIso)
     : null;
 
-  const matchedPolicyOnly =
-    normalizedQuery && !matchedInventoryProduct
-      ? matchRgPolicyByBarcodeOrSku(submittedCode, rgPolicyEntries)
-      : null;
+  const matchedPolicyOnly = !matchedInventoryProduct
+    ? selectedPolicyOverride ?? submittedLookup.policyEntry
+    : null;
 
-  function triggerBarcodeLookup(raw: string) {
-    const cleaned = raw.trim();
-    if (!cleaned) return;
-    setScanInput(cleaned);
-    setSubmittedCode(cleaned);
+  function handleSelectSuggestion(item: LookupSuggestion) {
+    setShowSuggestions(false);
+    const displayValue =
+      lookupField === 'barcode'
+        ? item.barcode || item.sku
+        : lookupField === 'sku'
+        ? item.sku
+        : item.title;
+    setScanInput(displayValue);
+    setSubmittedQuery(displayValue);
+    setSubmittedField(lookupField);
+    if (item.type === 'inventory' && item.product) {
+      setSelectedProductOverride(item.product);
+      setSelectedPolicyOverride(null);
+    } else if (item.type === 'policy' && item.policy) {
+      setSelectedProductOverride(null);
+      setSelectedPolicyOverride(item.policy);
+    }
+  }
+
+  function handleScanInputChange(nextVal: string) {
+    setScanInput(nextVal);
+    setShowSuggestions(nextVal.trim().length > 0);
+
+    if (lookupField === 'barcode') {
+      const now = performance.now();
+      const prev = keyTimestampsRef.current;
+      // Reset burst buffer if pause > 220ms
+      if (prev.length > 0 && now - prev[prev.length - 1] > 220) {
+        keyTimestampsRef.current = [now];
+      } else {
+        keyTimestampsRef.current = [...prev.slice(-24), now];
+      }
+
+      if (autoEnterTimerRef.current !== null) {
+        window.clearTimeout(autoEnterTimerRef.current);
+        autoEnterTimerRef.current = null;
+      }
+
+      // If rapid USB handheld barcode scanner burst detected, auto-enter automatically
+      if (shouldAutoEnterBarcode(nextVal, keyTimestampsRef.current)) {
+        autoEnterTimerRef.current = window.setTimeout(() => {
+          triggerLookup(nextVal, 'barcode', true);
+        }, 160);
+      }
+    }
   }
 
   async function handlePolicyFileSelected(e: React.ChangeEvent<HTMLInputElement>) {
@@ -351,61 +489,222 @@ export function ScanWorkspaceView({
           <section className="glass-surface rounded-2xl p-6 space-y-4">
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                USB / Bluetooth Handheld & Webcam Barcode Lookup
+                Handheld Barcode Scanner & Catalog Lookup
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Scan directly with a keyboard-wedge scanner (auto-submits on Enter), use your webcam, or type a UPC / EAN / SKU.
+                {lookupField === 'barcode'
+                  ? 'USB/Bluetooth handheld scanners auto-enter automatically on scan — no click required.'
+                  : lookupField === 'sku'
+                  ? 'Search local Inventory and RG Policy records by exact or partial SKU.'
+                  : 'Search local Inventory and RG Policy records by item description or product name.'}
               </p>
             </div>
 
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                triggerBarcodeLookup(scanInput);
+                triggerLookup(scanInput, lookupField, lookupField === 'barcode');
               }}
               className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
             >
+              {/* Dropdown switching between Barcode/UPC, SKU, and Item Description */}
+              <div className="relative shrink-0 sm:w-48">
+                <label htmlFor="scan-lookup-field" className="sr-only">
+                  Lookup field
+                </label>
+                <select
+                  id="scan-lookup-field"
+                  aria-label="Lookup field"
+                  value={lookupField}
+                  onChange={(e) => {
+                    const nextField = e.target.value as LookupFieldMode;
+                    setLookupField(nextField);
+                    setScanInput('');
+                    setSubmittedQuery('');
+                    setSelectedProductOverride(null);
+                    setSelectedPolicyOverride(null);
+                    setShowSuggestions(false);
+                    keyTimestampsRef.current = [];
+                  }}
+                  className="glass-input !py-2.5 !pr-9 appearance-none font-medium text-xs cursor-pointer"
+                >
+                  <option value="barcode">Barcode / UPC</option>
+                  <option value="sku">SKU</option>
+                  <option value="description">Item Description</option>
+                </select>
+                <ChevronDown
+                  className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+              </div>
+
               <div className="relative flex-1">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   ref={barcodeInputRef}
                   type="text"
-                  aria-label="Barcode or SKU scanner input"
+                  aria-label={
+                    lookupField === 'barcode'
+                      ? 'Barcode or UPC scanner input'
+                      : lookupField === 'sku'
+                      ? 'SKU lookup input'
+                      : 'Item description lookup input'
+                  }
                   value={scanInput}
-                  onChange={(e) => setScanInput(e.target.value)}
-                  placeholder="Scan barcode or enter UPC / EAN / SKU and press Enter…"
-                  className="glass-input !pl-10 !py-2.5 font-mono text-sm"
+                  onChange={(e) => handleScanInputChange(e.target.value)}
+                  onFocus={() => {
+                    if (scanInput.trim().length > 0) setShowSuggestions(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Tab' && lookupField === 'barcode' && scanInput.trim()) {
+                      e.preventDefault();
+                      triggerLookup(scanInput, 'barcode', true);
+                    } else if (e.key === 'Escape') {
+                      setShowSuggestions(false);
+                    }
+                  }}
+                  placeholder={
+                    lookupField === 'barcode'
+                      ? 'Scan barcode / UPC (auto-enters automatically)…'
+                      : lookupField === 'sku'
+                      ? 'Enter SKU (e.g. PH-AMOX-500 or PH-LOSA-50)…'
+                      : 'Search by item description (e.g. Amoxicillin, Losartan)…'
+                  }
+                  className={`glass-input !pl-10 !py-2.5 text-sm ${
+                    lookupField === 'description' ? '' : 'font-mono'
+                  }`}
                 />
+
+                {/* Live clickable suggestions dropdown for SKU / Item Description / partial Barcode */}
+                {showSuggestions &&
+                  scanInput.trim().length > 0 &&
+                  liveLookup.suggestions.length > 0 &&
+                  (lookupField !== 'barcode' || !submittedQuery || scanInput !== submittedQuery) && (
+                    <div
+                      role="listbox"
+                      aria-label="Matching items"
+                      className="absolute left-0 right-0 top-full mt-1.5 z-30 glass-modal rounded-xl overflow-hidden divide-y divide-slate-200/70 dark:divide-slate-800/70 max-h-64 overflow-y-auto"
+                    >
+                      {liveLookup.suggestions.map((item) => (
+                        <button
+                          key={item.key}
+                          type="button"
+                          role="option"
+                          aria-selected={false}
+                          onClick={() => handleSelectSuggestion(item)}
+                          className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-sky-50/80 dark:hover:bg-sky-950/35 transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {item.title}
+                            </p>
+                            <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                              {item.sku} · {item.barcode || 'No barcode'} · {item.category}
+                            </p>
+                          </div>
+                          <span
+                            className={`text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                              item.type === 'inventory'
+                                ? 'text-sky-700 dark:text-sky-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            {item.type === 'inventory'
+                              ? 'In Inventory'
+                              : `RG Policy (${item.pullOutDays}d)`}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
               </div>
+
               <button
                 type="submit"
                 className="px-5 py-2.5 text-xs font-semibold rounded-lg bg-sky-600 text-white hover:bg-sky-700 transition-colors whitespace-nowrap shrink-0"
               >
-                Lookup Code
-              </button>
-              <button
-                type="button"
-                onClick={() => setWebcamBarcodeOpen(true)}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white transition-colors whitespace-nowrap shrink-0"
-              >
-                <Camera className="w-4 h-4" />
-                Webcam Scanner
+                Lookup
               </button>
             </form>
 
-            {/* Quick keyboard/mouse test scan buttons */}
+            {/* Quick keyboard/mouse test lookup links adapted to selected dropdown mode */}
             {(() => {
               const stockedCodes = new Set(products.map((p) => stripLeadingZeros(p.barcode)));
               const unstockedPolicy = rgPolicyEntries.find(
                 (e) => e.barcode && !stockedCodes.has(stripLeadingZeros(e.barcode))
               );
               const sampleRgCode = unstockedPolicy?.barcode || '4800223344556';
+              const sampleRgSku = unstockedPolicy?.sku || 'PH-LOSA-50';
+              const sampleRgDesc = unstockedPolicy?.description || 'Losartan Potassium 50mg Tablet 30s';
+
+              if (lookupField === 'sku') {
+                return (
+                  <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-slate-500 dark:text-slate-400">
+                    <span>Quick SKU lookups:</span>
+                    <button
+                      type="button"
+                      onClick={() => triggerLookup('PH-IBUP-100', 'sku')}
+                      className="font-mono text-xs underline decoration-slate-300 dark:decoration-slate-700 underline-offset-2 hover:text-red-600 dark:hover:text-red-400 transition-colors"
+                    >
+                      PH-IBUP-100 (Expired)
+                    </button>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => triggerLookup('PH-AMOX-500', 'sku')}
+                      className="font-mono text-xs underline decoration-slate-300 dark:decoration-slate-700 underline-offset-2 hover:text-orange-600 dark:hover:text-orange-400 transition-colors"
+                    >
+                      PH-AMOX-500 (Pull-Out Due)
+                    </button>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => triggerLookup(sampleRgSku, 'sku')}
+                      className="font-mono text-xs underline decoration-slate-300 dark:decoration-slate-700 underline-offset-2 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors"
+                    >
+                      {sampleRgSku} (RG Policy Match)
+                    </button>
+                  </div>
+                );
+              }
+
+              if (lookupField === 'description') {
+                return (
+                  <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-slate-500 dark:text-slate-400">
+                    <span>Quick description lookups:</span>
+                    <button
+                      type="button"
+                      onClick={() => triggerLookup('Pediatric Ibuprofen', 'description')}
+                      className="text-xs underline decoration-slate-300 dark:decoration-slate-700 underline-offset-2 hover:text-red-600 dark:hover:text-red-400 transition-colors"
+                    >
+                      Pediatric Ibuprofen (Expired)
+                    </button>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => triggerLookup('Amoxicillin 500mg', 'description')}
+                      className="text-xs underline decoration-slate-300 dark:decoration-slate-700 underline-offset-2 hover:text-orange-600 dark:hover:text-orange-400 transition-colors"
+                    >
+                      Amoxicillin 500mg (Pull-Out Due)
+                    </button>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => triggerLookup(sampleRgDesc, 'description')}
+                      className="text-xs underline decoration-slate-300 dark:decoration-slate-700 underline-offset-2 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors"
+                    >
+                      {sampleRgDesc.split(' ').slice(0, 3).join(' ')} (RG Policy Match)
+                    </button>
+                  </div>
+                );
+              }
+
               return (
                 <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-slate-500 dark:text-slate-400">
                   <span>Quick test scans:</span>
                   <button
                     type="button"
-                    onClick={() => triggerBarcodeLookup('4800100200303')}
+                    onClick={() => triggerLookup('4800100200303', 'barcode')}
                     className="font-mono text-xs underline decoration-slate-300 dark:decoration-slate-700 underline-offset-2 hover:text-red-600 dark:hover:text-red-400 transition-colors"
                   >
                     4800100200303 (Expired)
@@ -413,7 +712,7 @@ export function ScanWorkspaceView({
                   <span aria-hidden="true">·</span>
                   <button
                     type="button"
-                    onClick={() => triggerBarcodeLookup('4800100200301')}
+                    onClick={() => triggerLookup('4800100200301', 'barcode')}
                     className="font-mono text-xs underline decoration-slate-300 dark:decoration-slate-700 underline-offset-2 hover:text-orange-600 dark:hover:text-orange-400 transition-colors"
                   >
                     4800100200301 (Pull-Out Due)
@@ -421,7 +720,7 @@ export function ScanWorkspaceView({
                   <span aria-hidden="true">·</span>
                   <button
                     type="button"
-                    onClick={() => triggerBarcodeLookup(sampleRgCode)}
+                    onClick={() => triggerLookup(sampleRgCode, 'barcode')}
                     className="font-mono text-xs underline decoration-slate-300 dark:decoration-slate-700 underline-offset-2 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors"
                   >
                     {sampleRgCode} (RG Policy Match)
@@ -432,7 +731,7 @@ export function ScanWorkspaceView({
           </section>
 
           {/* Lookup Result Area */}
-          {submittedCode && inventoryEvaluation && (
+          {submittedQuery && inventoryEvaluation && (
             <section className="glass-surface rounded-2xl overflow-hidden">
               {/* Prominent Safety Warning Banner when Expired or Pull-Out Due */}
               {inventoryEvaluation.hasExpired ? (
@@ -547,7 +846,7 @@ export function ScanWorkspaceView({
           )}
 
           {/* Not in Inventory, Matched in RG Policy */}
-          {submittedCode && !inventoryEvaluation && matchedPolicyOnly && (
+          {submittedQuery && !inventoryEvaluation && matchedPolicyOnly && (
             <section className="glass-surface rounded-2xl overflow-hidden border-emerald-300/80 dark:border-emerald-800/70">
               <div className="bg-emerald-600/12 dark:bg-emerald-500/15 px-6 py-4 border-b border-emerald-200/80 dark:border-emerald-800/60 flex items-center gap-3">
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
@@ -556,7 +855,7 @@ export function ScanWorkspaceView({
                     RG Policy Match · {rgPolicyMeta.filename}
                   </p>
                   <p className="text-xs text-emerald-700 dark:text-emerald-300 mt-0.5">
-                    Not yet in local Inventory. Found exact policy match ready for one-click auto-fill.
+                    Not yet in local Inventory. Found policy match ready for one-click auto-fill.
                   </p>
                 </div>
               </div>
@@ -565,10 +864,10 @@ export function ScanWorkspaceView({
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div>
                     <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-                      {matchedPolicyOnly.entry.description}
+                      {matchedPolicyOnly.description}
                     </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                      {matchedPolicyOnly.entry.category} · {matchedPolicyOnly.entry.vendor}
+                      {matchedPolicyOnly.category} · {matchedPolicyOnly.vendor}
                     </p>
                   </div>
 
@@ -576,13 +875,15 @@ export function ScanWorkspaceView({
                     type="button"
                     onClick={() =>
                       onOpenAddProductWithPrefill({
-                        barcode: submittedCode,
-                        name: matchedPolicyOnly.entry.description,
-                        sku: matchedPolicyOnly.entry.sku,
-                        category: matchedPolicyOnly.entry.category,
-                        supplier: matchedPolicyOnly.entry.vendor,
-                        notes: `${matchedPolicyOnly.entry.description} · RG Policy: ${matchedPolicyOnly.entry.returnPolicyText}`,
-                        pullOutLeadDays: matchedPolicyOnly.entry.pullOutDays,
+                        barcode:
+                          matchedPolicyOnly.barcode ||
+                          (submittedField === 'barcode' ? submittedQuery : ''),
+                        name: matchedPolicyOnly.description,
+                        sku: matchedPolicyOnly.sku,
+                        category: matchedPolicyOnly.category,
+                        supplier: matchedPolicyOnly.vendor,
+                        notes: `${matchedPolicyOnly.description} · RG Policy: ${matchedPolicyOnly.returnPolicyText}`,
+                        pullOutLeadDays: matchedPolicyOnly.pullOutDays,
                       })
                     }
                     className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0"
@@ -596,25 +897,25 @@ export function ScanWorkspaceView({
                   <div>
                     <dt className="text-slate-500 dark:text-slate-400">SKU</dt>
                     <dd className="font-mono font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
-                      {matchedPolicyOnly.entry.sku}
+                      {matchedPolicyOnly.sku}
                     </dd>
                   </div>
                   <div>
                     <dt className="text-slate-500 dark:text-slate-400">Barcode</dt>
                     <dd className="font-mono font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
-                      {matchedPolicyOnly.entry.barcode || submittedCode}
+                      {matchedPolicyOnly.barcode || '—'}
                     </dd>
                   </div>
                   <div>
                     <dt className="text-slate-500 dark:text-slate-400">Category</dt>
                     <dd className="font-medium text-slate-900 dark:text-slate-100 mt-0.5">
-                      {matchedPolicyOnly.entry.category}
+                      {matchedPolicyOnly.category}
                     </dd>
                   </div>
                   <div>
                     <dt className="text-slate-500 dark:text-slate-400">Return Policy Pull-Out</dt>
                     <dd className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
-                      {matchedPolicyOnly.entry.pullOutDays} days ({matchedPolicyOnly.entry.returnPolicyText})
+                      {matchedPolicyOnly.pullOutDays} days ({matchedPolicyOnly.returnPolicyText})
                     </dd>
                   </div>
                 </dl>
@@ -623,19 +924,31 @@ export function ScanWorkspaceView({
           )}
 
           {/* Not Found in Inventory or RG Policy */}
-          {submittedCode && !inventoryEvaluation && !matchedPolicyOnly && (
+          {submittedQuery && !inventoryEvaluation && !matchedPolicyOnly && (
             <section className="glass-surface rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
               <div>
                 <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Barcode Not Found
+                  Item Not Found
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Code <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{submittedCode}</span> was not found in local Inventory or in {rgPolicyMeta.filename}.
+                  No match for{' '}
+                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                    {submittedQuery}
+                  </span>{' '}
+                  ({submittedField === 'barcode' ? 'Barcode / UPC' : submittedField === 'sku' ? 'SKU' : 'Item Description'}) in local Inventory or in {rgPolicyMeta.filename}.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => onOpenAddProductWithPrefill({ barcode: submittedCode })}
+                onClick={() =>
+                  onOpenAddProductWithPrefill(
+                    submittedField === 'barcode'
+                      ? { barcode: submittedQuery }
+                      : submittedField === 'sku'
+                      ? { sku: submittedQuery }
+                      : { name: submittedQuery }
+                  )
+                }
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-sky-600 text-white hover:bg-sky-700 transition-colors whitespace-nowrap shrink-0"
               >
                 <Plus className="w-4 h-4" />
@@ -761,15 +1074,6 @@ export function ScanWorkspaceView({
                     <Upload className="w-3.5 h-3.5" />
                   )}
                   {scanningReceipt ? 'Extracting Table…' : 'Upload Receipt Image'}
-                </button>
-                <button
-                  type="button"
-                  disabled={scanningReceipt}
-                  onClick={() => setWebcamReceiptOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300/85 dark:border-slate-700/85 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-                >
-                  <Camera className="w-3.5 h-3.5" />
-                  Webcam Capture
                 </button>
               </div>
             </section>
@@ -966,32 +1270,6 @@ export function ScanWorkspaceView({
             </div>
           </section>
         </div>
-      )}
-
-      {webcamBarcodeOpen && (
-        <WebcamBarcodeModal
-          mode="barcode"
-          title="Webcam Barcode Scanner"
-          subtitle="Align the UPC, EAN, or Code 128 barcode inside the guide box."
-          onClose={() => setWebcamBarcodeOpen(false)}
-          onBarcodeDetected={(code) => {
-            setWebcamBarcodeOpen(false);
-            triggerBarcodeLookup(code);
-          }}
-        />
-      )}
-
-      {webcamReceiptOpen && (
-        <WebcamBarcodeModal
-          mode="photo"
-          title="Capture Delivery Receipt"
-          subtitle="Position the delivery receipt table clearly in view and capture."
-          onClose={() => setWebcamReceiptOpen(false)}
-          onPhotoCaptured={(b64, mime) => {
-            setWebcamReceiptOpen(false);
-            handleReceiptImagePayload(b64, mime);
-          }}
-        />
       )}
 
       {editingRow && (

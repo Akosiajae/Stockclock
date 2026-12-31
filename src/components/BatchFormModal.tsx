@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { CalendarClock, Camera, Loader2, Upload, X } from 'lucide-react';
+import { CalendarClock, Loader2, Upload, X } from 'lucide-react';
 import type { Batch, BatchRecordStatus, Product, StoreSettings } from '../types.ts';
 import { api } from '../api.ts';
 import {
@@ -10,7 +10,6 @@ import {
   getLocalTodayIso,
   isValidIsoDate,
 } from '../utils/dateAndStatus.ts';
-import { WebcamBarcodeModal } from './WebcamBarcodeModal.tsx';
 
 interface BatchFormModalProps {
   mode: 'create' | 'edit';
@@ -50,7 +49,6 @@ export function BatchFormModal({
   );
   const [status, setStatus] = useState<BatchRecordStatus>(batch?.status ?? 'Active');
   const [locationNote, setLocationNote] = useState(batch?.locationNote ?? '');
-  const [webcamOpen, setWebcamOpen] = useState(false);
   const [scanningPackaging, setScanningPackaging] = useState(false);
   const [scanNote, setScanNote] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -179,15 +177,6 @@ export function BatchFormModal({
                 <button
                   type="button"
                   disabled={scanningPackaging}
-                  onClick={() => setWebcamOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-                >
-                  <Camera className="w-3.5 h-3.5" />
-                  Camera
-                </button>
-                <button
-                  type="button"
-                  disabled={scanningPackaging}
                   onClick={() => fileInputRef.current?.click()}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
                 >
@@ -196,7 +185,7 @@ export function BatchFormModal({
                   ) : (
                     <Upload className="w-3.5 h-3.5" />
                   )}
-                  Upload
+                  Upload Photo
                 </button>
               </div>
             </div>
@@ -376,19 +365,6 @@ export function BatchFormModal({
           </form>
         </div>
       </div>
-
-      {webcamOpen && (
-        <WebcamBarcodeModal
-          mode="photo"
-          title="Scan Packaging Expiry & Batch #"
-          subtitle="Point the webcam at the EXP date and optional Lot/Batch text."
-          onClose={() => setWebcamOpen(false)}
-          onPhotoCaptured={(b64, mime) => {
-            setWebcamOpen(false);
-            processPackagingImage(b64, mime);
-          }}
-        />
-      )}
     </>
   );
 }
